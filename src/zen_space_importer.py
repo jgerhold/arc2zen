@@ -233,19 +233,16 @@ class ZenSpaceImporter:
             logger.info(f"🔧 Mapping {len(arc_spaces)} Arc spaces to Firefox containers...")
 
             # ── 1. Find the built-in Work / Personal container IDs ──────────
+            # Fresh Zen profiles (seen on Zen 1.26) ship without Firefox's default
+            # Work/Personal containers; containers.json then only holds internal
+            # identities such as userContextIdInternal.thumbnail, which can sit on
+            # id 1. So never assume the Firefox default ids: a missing Work or
+            # Personal container is created when a space needs it (see below).
             container_config = self.load_existing_containers()
-            work_id     = 2  # Firefox default
-            personal_id = 1  # Firefox default
+            work_id, personal_id = self._find_builtin_containers(container_config)
 
-            for identity in container_config.get('identities', []):
-                l10n = identity.get('l10nId', '')
-                uid  = identity['userContextId']
-                if 'work' in l10n:
-                    work_id = uid
-                elif 'personal' in l10n:
-                    personal_id = uid
-
-            logger.info(f"  📦 Work container ID={work_id} · Personal container ID={personal_id}")
+            logger.info(f"  📦 Work container ID={work_id or 'missing'} · "
+                        f"Personal container ID={personal_id or 'missing'}")
 
             # ── 2. Remove per-space containers from previous migration runs ──
             # Previous versions of this tool created one custom Firefox container
@@ -260,12 +257,21 @@ class ZenSpaceImporter:
             arc_names_lower = {s['space_name'].lower() for s in arc_spaces}
             if per_profile:
                 work_profile, personal_profile, own_profiles = self._split_profiles(arc_spaces)
+                # Without a built-in Work/Personal container, those profiles get a
+                # container named after their first space too, like own_profiles
+                first_space = {}
+                for space in arc_spaces:
+                    first_space.setdefault(space.get('profile') or 'Default', space['space_name'])
+                if work_id is None:
+                    own_profiles = {work_profile: first_space[work_profile], **own_profiles}
+                if personal_profile and personal_id is None:
+                    own_profiles[personal_profile] = first_space[personal_profile]
                 # Keep the containers an earlier per-profile run created, so they are reused
                 arc_names_lower -= {name.lower() for name in own_profiles.values()}
             before = len(container_config['identities'])
             container_config['identities'] = [
                 c for c in container_config['identities']
-                if not (
+                if c['userContextId'] in (work_id, personal_id) or not (
                     # Has a plain name (not a built-in l10nId container)
                     c.get('name') and not c.get('l10nId')
                     # Name matches an Arc space
@@ -343,9 +349,13 @@ class ZenSpaceImporter:
                 )
 
                 if is_personal:
+                    if personal_id is None:
+                        personal_id = self._get_or_create_container(container_config, 'Personal')
                     cid   = personal_id
                     label = 'Personal'
                 else:
+                    if work_id is None:
+                        work_id = self._get_or_create_container(container_config, 'Work')
                     cid   = work_id
                     label = 'Work'
 
@@ -366,6 +376,27 @@ class ZenSpaceImporter:
         except Exception as e:
             logger.error(f"Failed to map Arc spaces to containers: {e}")
             return {}
+
+    @staticmethod
+    def _find_builtin_containers(container_config: Dict) -> Tuple[Optional[int], Optional[int]]:
+        """Return the ids of the Work and Personal containers, None for a missing one.
+
+        Matches Firefox's built-ins by l10nId (user-context-work/-personal) or a
+        container the user named 'Work'/'Personal'. Hidden internal identities
+        (public: false, e.g. userContextIdInternal.thumbnail) never match.
+        """
+        work_id = personal_id = None
+        for identity in container_config.get('identities', []):
+            uid = identity.get('userContextId')
+            if not identity.get('public', True) or uid is None or uid >= MAX_USER_CONTEXT_ID:
+                continue
+            l10n = (identity.get('l10nId') or '').lower()
+            name = (identity.get('name') or '').lower()
+            if work_id is None and ('work' in l10n or name == 'work'):
+                work_id = uid
+            elif personal_id is None and ('personal' in l10n or name == 'personal'):
+                personal_id = uid
+        return work_id, personal_id
 
     @staticmethod
     def _split_profiles(arc_spaces: List) -> Tuple[str, Optional[str], Dict[str, str]]:
@@ -395,7 +426,7 @@ class ZenSpaceImporter:
         """Return the id of the container called name, adding it if it doesn't exist."""
         identities = container_config['identities']
         for identity in identities:
-            if (identity.get('name') or '').lower() == name.lower():
+            if identity.get('public', True) and (identity.get('name') or '').lower() == name.lower():
                 logger.info(f"  📁 Using existing container: {name} -> {identity['userContextId']}")
                 return identity['userContextId']
 

@@ -311,3 +311,65 @@ class TestPerProfileContainers:
             make_arc_space_data("Gamma", profile="Profile 3"),
         ])
         assert mappings == {"Alpha": 2, "Gamma": 1, "Beta": 5}
+
+
+# ---------------------------------------------------------------------------
+# Fresh Zen profile — no built-in Work/Personal containers (seen on Zen 1.26)
+# ---------------------------------------------------------------------------
+
+# containers.json of a brand-new Zen 1.26 profile: only internal identities,
+# with the thumbnail one on id 1 (where Firefox would put Personal).
+FRESH_ZEN_CONTAINERS = {
+    "version": 9, "lastUserContextId": 1,
+    "identities": [
+        {"userContextId": 1, "public": False, "icon": "", "color": "",
+         "name": "userContextIdInternal.thumbnail"},
+        {"userContextId": 4294967295, "public": False, "icon": "", "color": "",
+         "name": "userContextIdInternal.webextStorageLocal"},
+    ],
+    "siteAssociations": {},
+}
+
+
+class TestFreshProfileWithoutBuiltins:
+    SPACES = [
+        make_arc_space_data("Priv", profile="Profile 1"),
+        make_arc_space_data("BU",   profile="Default"),
+        make_arc_space_data("PON",  profile="Profile 2"),
+        make_arc_space_data("Anne", profile="Profile 4"),
+    ]
+
+    def _run(self, tmp_path, per_profile, write_file=True):
+        from zen_space_importer import ZenProfile, ZenSpaceImporter
+        if write_file:
+            (tmp_path / "containers.json").write_text(json.dumps(FRESH_ZEN_CONTAINERS))
+            (tmp_path / "prefs.js").write_text("")
+        importer = ZenSpaceImporter(ZenProfile(name="Default", path=tmp_path))
+        return importer.import_arc_spaces_as_containers(
+            make_arc_export(self.SPACES), per_profile=per_profile)
+
+    def _public_ids(self, tmp_path):
+        containers = _load_containers(tmp_path / "containers.json")
+        return {c["userContextId"]: c.get("name") for c in containers["identities"] if c["public"]}
+
+    def test_per_profile_gives_every_profile_its_own_container(self, tmp_path):
+        mappings = self._run(tmp_path, per_profile=True)
+        assert len(set(mappings.values())) == 4, mappings
+        assert 1 not in mappings.values(), "must never use the internal thumbnail container"
+        public = self._public_ids(tmp_path)
+        assert {public[mappings[name]] for name in mappings} == {"Priv", "BU", "PON", "Anne"}
+        containers = _load_containers(tmp_path / "containers.json")
+        assert containers["lastUserContextId"] == max(public)
+
+    def test_per_profile_rerun_reuses_containers(self, tmp_path):
+        first = self._run(tmp_path, per_profile=True)
+        second = self._run(tmp_path, per_profile=True, write_file=False)
+        assert first == second
+        assert len(self._public_ids(tmp_path)) == 4
+
+    def test_default_mode_creates_missing_work_and_personal(self, tmp_path):
+        mappings = self._run(tmp_path, per_profile=False)
+        assert 1 not in mappings.values(), "must never use the internal thumbnail container"
+        public = self._public_ids(tmp_path)
+        assert public[mappings["Anne"]] == "Personal"
+        assert {public[mappings[n]] for n in ("Priv", "BU", "PON")} == {"Work"}
