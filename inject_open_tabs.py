@@ -116,19 +116,25 @@ def pick_window(session):
 
 
 def workspace_map(window):
-    """name -> {uuid, container_id}. container_id = modal userContextId of the
-    workspace's existing tabs (so injected tabs match their pinned siblings)."""
-    name_to_uuid = {s.get('name'): s.get('uuid')
-                    for s in window.get('spaces', []) if s.get('name') and s.get('uuid')}
+    """name -> {uuid, container_id}. container_id = the workspace's own
+    container (containerTabId) when it has one, else the modal userContextId of
+    the workspace's existing tabs (so injected tabs match their pinned siblings).
+
+    The workspace's container comes first: since Zen 1.20 pinned tabs live only
+    in zen-sessions.jsonlz4, so right after a migration the sessionstore window
+    holds no tabs of the workspace and the modal guess would fall back to 0."""
+    spaces = [s for s in window.get('spaces', []) if s.get('name') and s.get('uuid')]
     per_uuid = {}
     for t in window.get('tabs', []):
         ws = t.get('zenWorkspace')
         if ws:
             per_uuid.setdefault(ws, Counter())[t.get('userContextId', 0)] += 1
     out = {}
-    for name, ws_uuid in name_to_uuid.items():
-        cid = per_uuid.get(ws_uuid, Counter({0: 1})).most_common(1)[0][0]
-        out[name] = {'uuid': ws_uuid, 'container_id': int(cid)}
+    for space in spaces:
+        ws_uuid = space['uuid']
+        cid = space.get('containerTabId') or \
+            per_uuid.get(ws_uuid, Counter({0: 1})).most_common(1)[0][0]
+        out[space['name']] = {'uuid': ws_uuid, 'container_id': int(cid)}
     return out
 
 
