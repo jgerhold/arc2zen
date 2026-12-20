@@ -58,6 +58,8 @@ def _make_sidebar(spaces_info: list, topapps: list) -> dict:
         profile_value = {}
         if ta.get("profile"):
             profile_value = {"custom": {"_0": {"directoryBasename": ta["profile"]}}}
+            if ta.get("machine"):
+                profile_value["custom"]["_0"]["machineID"] = ta["machine"]
         else:
             profile_value = {"default": {}}
         items[ta_id] = {
@@ -297,3 +299,51 @@ class TestAssignEssentialTabToSpaceGeneric:
         }
         result = extractor._assign_essential_tab_to_space(["tab1"], items_lookup, spaces_info)
         assert result == "orphaned"
+
+
+class TestEssentialsFromOtherMacs:
+    """Arc syncs one topApps container per Mac a profile was used on; only this Mac's counts."""
+
+    SPACES = [
+        {"id": "priv", "name": "Priv", "profile": "Profile 1"},
+        {"id": "pon",  "name": "PON",  "profile": "Profile 2"},
+    ]
+    SPACES_INFO = {
+        "priv": {"name": "Priv", "icon": None, "profile": "Profile 1", "color": None},
+        "pon":  {"name": "PON",  "icon": None, "profile": "Profile 2", "color": None},
+    }
+    TOPAPPS = [
+        {"id": "ta-here", "profile": "Profile 1", "machine": "THIS-MAC",
+         "tabs": [{"url": "http://homeassistant.local", "title": "Home Assistant"}]},
+        {"id": "ta-old", "profile": "Profile 1", "machine": "OLD-MAC",
+         "tabs": [{"url": "https://tempo.example", "title": "Tempo"}]},
+        {"id": "ta-pon", "profile": "Profile 2", "machine": "THIS-MAC",
+         "tabs": [{"url": "https://jira.example", "title": "Jira"}]},
+    ]
+
+    def _run(self, machine_id):
+        extractor = ArcPinnedTabExtractor()
+        extractor.skip_default_essentials = True
+        extractor._machine_id = machine_id
+        sidebar = _make_sidebar(self.SPACES, self.TOPAPPS)
+        result = extractor._extract_essential_tabs_distributed(sidebar, self.SPACES_INFO)
+        return {space: [t.url for t in tabs] for space, tabs in result.items()}
+
+    def test_keeps_only_this_macs_essentials(self):
+        result = self._run("THIS-MAC")
+        assert result["priv"] == ["http://homeassistant.local"]
+        assert result["pon"] == ["https://jira.example"]
+
+    def test_this_mac_wins_even_when_outnumbered(self):
+        assert self._run("OLD-MAC")["priv"] == ["https://tempo.example"]
+
+    def test_unknown_machine_falls_back_to_most_common_machine(self):
+        assert self._run(None)["priv"] == ["http://homeassistant.local"]
+
+    def test_single_container_from_other_mac_is_kept(self):
+        extractor = ArcPinnedTabExtractor()
+        extractor.skip_default_essentials = True
+        extractor._machine_id = "THIS-MAC"
+        sidebar = _make_sidebar(self.SPACES[:1], [dict(self.TOPAPPS[1])])
+        result = extractor._extract_essential_tabs_distributed(sidebar, {"priv": self.SPACES_INFO["priv"]})
+        assert [t.url for t in result["priv"]] == ["https://tempo.example"]

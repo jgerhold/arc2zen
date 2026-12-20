@@ -9,10 +9,13 @@ This provides the actual user-organized pinned tabs, not browsing history.
 import json
 import logging
 import os
+import subprocess
+import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 # Set up logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -504,6 +507,8 @@ class ArcPinnedTabExtractor:
                 profile_to_space[profile] = space_id
                 logger.info(f"    📌 Profile '{profile}' → space '{space_info['name']}' (primary)")
 
+        stale_topapps = self._other_machine_topapps(items_lookup)
+
         # Look for topApps containers and map them to spaces
         for item_id, item_data in items_lookup.items():
             container_type = item_data.get('data', {}).get('itemContainer', {}).get('containerType', {})
@@ -511,6 +516,11 @@ class ArcPinnedTabExtractor:
             # Check if this is a topApps container
             if 'topApps' in container_type:
                 logger.info(f"  🔍 Found topApps container: {item_id}")
+
+                if item_id in stale_topapps:
+                    logger.info(f"    ⏭️  Skipping Essentials synced from another Mac "
+                                f"(machine {stale_topapps[item_id]})")
+                    continue
 
                 # Extract profile information from topApps container
                 topapps_data = container_type['topApps']['_0']
@@ -577,6 +587,61 @@ class ArcPinnedTabExtractor:
                             logger.info(f"    ⭐ Essential tab for {target_space_name}: {title}")
 
         return essential_tabs_by_space
+
+    @staticmethod
+    def _topapps_profile(item_data: Dict) -> Tuple[Optional[str], Optional[str]]:
+        """(directoryBasename, machineID) of a topApps container; (None, None) for others."""
+        container_type = item_data.get('data', {}).get('itemContainer', {}).get('containerType', {})
+        if 'topApps' not in container_type:
+            return None, None
+        topapps_data = container_type['topApps'].get('_0', {})
+        custom = topapps_data.get('custom', {}).get('_0', {}) if 'custom' in topapps_data else {}
+        if custom:
+            return custom.get('directoryBasename'), custom.get('machineID')
+        return 'Default', None
+
+    def _arc_machine_id(self) -> Optional[str]:
+        """This Mac's Arc machine ID (Arc stores it in its preferences), or None."""
+        if not hasattr(self, '_machine_id'):
+            self._machine_id = None
+            if sys.platform == 'darwin':
+                try:
+                    out = subprocess.run(
+                        ['defaults', 'read', 'company.thebrowser.Browser', 'machineID'],
+                        capture_output=True, text=True, timeout=5)
+                    self._machine_id = (out.stdout.strip() or None) if out.returncode == 0 else None
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        return self._machine_id
+
+    def _other_machine_topapps(self, items_lookup: Dict) -> Dict[str, str]:
+        """topApps containers to skip: {container id: machineID}.
+
+        Arc syncs the sidebar across Macs, so one profile can carry a topApps
+        (Essentials) container per Mac it was used on, each with its own
+        machineID. Arc shows only the current Mac's, so when a profile has
+        several, keep the one of this Mac. If this Mac's ID is unknown or none
+        of them matches, keep the machine most topApps containers belong to
+        (the profiles in use here are normally all on the same Mac).
+        """
+        by_profile: Dict[str, List[Tuple[str, str]]] = {}
+        machines: Counter = Counter()
+        for item_id, item_data in items_lookup.items():
+            profile, machine = self._topapps_profile(item_data)
+            if profile and machine:
+                by_profile.setdefault(profile, []).append((item_id, machine))
+                machines[machine] += 1
+
+        stale: Dict[str, str] = {}
+        for profile, containers in by_profile.items():
+            profile_machines = {machine for _, machine in containers}
+            if len(profile_machines) < 2:
+                continue
+            keep = self._arc_machine_id()
+            if keep not in profile_machines:
+                keep = max(profile_machines, key=lambda m: machines[m])
+            stale.update({item_id: machine for item_id, machine in containers if machine != keep})
+        return stale
 
     def _assign_essential_tab_to_space(self, children_ids: List[str], items_lookup: Dict, spaces_info: Dict) -> str:
         """Intelligently assign orphaned essential tabs to spaces based on URL patterns and content."""
